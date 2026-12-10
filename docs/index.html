@@ -228,11 +228,17 @@
         <div class="toolbar">
           <button id="btnLoadAps">Refresh from controller</button>
           <button class="secondary" id="btnImportCsvTrigger">Import CSV&hellip;</button>
-          <input type="file" id="csvImportInput" accept=".csv" hidden />
+          <input type="file" id="csvImportInput" accept=".csv,.txt" hidden />
           <button class="secondary" id="btnExportApsCsv">Export CSV</button>
         </div>
-        <p class="hint">CSV columns: <code>mac</code> (required, the row key), plus any of <code>name, ap_group, state, notes, md_ip, md_name, md_config_path, serial, central_site_id, ap_ip, model</code> &mdash; all optional. Unknown extra columns are kept for your reference and simply ignored on import.</p>
+        <label class="hint"><input type="checkbox" id="csvImportAsWorkingList" checked /> Use the file as my working list &mdash; show and select <strong>only</strong> the APs in it. Untick to merge the file into the full list instead.</label>
+        <p class="hint">CSV columns: <code>mac</code> and/or <code>name</code> to identify each AP, plus any of <code>ap_group, state, notes, md_ip, md_name, md_config_path, serial, central_site_id, ap_ip, model</code> &mdash; all optional. Unknown extra columns are ignored. A plain list with no header, one MAC or AP name per line, works too. APs listed by name only are matched when you refresh from the controller.</p>
         <div class="status-line" id="csvImportStatus"></div>
+      </div>
+
+      <div class="callout info" id="listScopeBanner" hidden>
+        <span>&#9432;</span>
+        <div><span id="listScopeText"></span> <button class="secondary" id="btnClearListScope">Show all tracked APs</button></div>
       </div>
 
       <div class="toolbar" id="groupFilterBar"></div>

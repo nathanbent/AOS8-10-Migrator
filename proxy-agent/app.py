@@ -345,9 +345,20 @@ def _md_config_path_for_ip(session_id, switch_ip):
     return "/md", None
 
 
-@app.get("/api/aos8/aps")
+@app.route("/api/aos8/aps", methods=["GET", "POST"])
 def aos8_aps():
+    """GET loads every AP the controller reports into the tracking store. POST does
+    the same but takes a JSON body of {"only_macs": [...], "only_names": [...]} and
+    then only touches APs on that list -- used when the GUI's working list is an
+    imported file, so refreshing from the controller fills in details for those APs
+    without pulling the rest of the controller's AP database into the migration."""
     session_id = request.args.get("session_id")
+    only_macs = only_names = None
+    if request.method == "POST":
+        body = request.get_json(force=True, silent=True) or {}
+        if "only_macs" in body or "only_names" in body:
+            only_macs = {store.normalize_mac(m) for m in body.get("only_macs") or []}
+            only_names = {str(n).strip().lower() for n in body.get("only_names") or []}
     try:
         client = _aos8_client(session_id)
     except KeyError as exc:
@@ -367,11 +378,15 @@ def aos8_aps():
         if not mac:
             skipped_no_mac += 1
             continue
+        mac = store.normalize_mac(mac) if only_macs is not None else mac
+        ap_name = _first(row, "Name", "AP Name")
+        if only_macs is not None and mac not in only_macs and str(ap_name or "").strip().lower() not in only_names:
+            continue
         switch_ip = _first(row, "Switch IP", "Switch IP Address", "Switch IP Addr")
         md_config_path, md_name = _md_config_path_for_ip(session_id, switch_ip) if switch_ip else ("/md", None)
         store.upsert_ap(
             mac,
-            name=_first(row, "Name", "AP Name"),
+            name=ap_name,
             ap_group=_first(row, "Group", "AP Group", "Group Name"),
             md_ip=switch_ip,
             md_name=md_name,

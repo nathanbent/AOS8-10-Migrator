@@ -6,6 +6,10 @@
     aos8SessionId: null,
     centralSessionId: null,
     aps: [], // tracked AP rows from /api/aos8/aps, /api/tracking, or a CSV import
+    // When set, the AP inventory is limited to the APs in an imported file:
+    // { macs: Set, names: Set (lowercased, for rows that had no mac), filename }.
+    // null means "show every AP in the tracking store".
+    listScope: null,
     selected: new Set(),
     unassignedSelected: new Set(),
     unassignedRows: [],
@@ -519,6 +523,90 @@
     });
   }
 
+  // ---------------------------------------------------- imported working list
+
+  function normalizeMac(mac) {
+    const text = String(mac || "").trim();
+    const digits = text.replace(/[:\-. ]/g, "").toLowerCase();
+    return /^[0-9a-f]{12}$/.test(digits) ? digits.match(/.{2}/g).join(":") : text;
+  }
+
+  function inListScope(ap) {
+    const scope = state.listScope;
+    if (!scope) return true;
+    return scope.macs.has(normalizeMac(ap.mac)) || scope.names.has(String(ap.name || "").trim().toLowerCase());
+  }
+
+  /** Names from the imported file that don't match any tracked AP yet -- they can
+   * only be resolved to a MAC by refreshing from the controller. */
+  function unresolvedListNames() {
+    if (!state.listScope) return [];
+    const have = new Set(state.aps.map((ap) => String(ap.name || "").trim().toLowerCase()));
+    return Array.from(state.listScope.names).filter((n) => !have.has(n));
+  }
+
+  /** Single place state.aps gets replaced. With an imported working list active,
+   * everything outside that list is dropped from the table AND from the selection,
+   * so pre-flight / convert / site assignment can't touch an AP that wasn't in the file. */
+  function setApList(rows) {
+    state.aps = (rows || []).filter(inListScope);
+    if (state.listScope) {
+      const visible = new Set(state.aps.map((ap) => ap.mac));
+      state.selected.forEach((mac) => { if (!visible.has(mac)) state.selected.delete(mac); });
+    }
+    renderApTable();
+    updateSelectedCount();
+    renderListScopeBanner();
+    markStepDone("inventory", state.aps.length > 0);
+  }
+
+  function renderListScopeBanner() {
+    const banner = document.getElementById("listScopeBanner");
+    const scope = state.listScope;
+    banner.hidden = !scope;
+    if (!scope) return;
+    const missing = unresolvedListNames();
+    let text = `Working list: ${state.aps.length} AP(s) from ${scope.filename}. Every other AP is hidden and can't be selected or converted.`;
+    if (missing.length) {
+      text += ` ${missing.length} AP name(s) from the file aren't matched yet — use "Refresh from controller" to look them up: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", …" : ""}`;
+    }
+    document.getElementById("listScopeText").textContent = text;
+  }
+
+  document.getElementById("btnClearListScope").addEventListener("click", async () => {
+    state.listScope = null;
+    try {
+      setApList(await api("GET", "/api/tracking", {}));
+      setStatus("csvImportStatus", "Showing every tracked AP again. Your selection was kept.", "");
+    } catch (err) {
+      renderListScopeBanner();
+      setStatus("csvImportStatus", `Couldn't reload the full list: ${err.message}`, "error");
+    }
+  });
+
+  /** Accepts a real CSV (header row with at least "mac" or "name", any letter case)
+   * or a bare one-per-line list of MACs / AP names with no header at all. */
+  function parseApListFile(text) {
+    const lines = parseCSV(text.replace(/^\uFEFF/, ""));
+    const headerKeys = lines.length ? Object.keys(lines[0]) : (text.trim() ? [text.trim().split(/[\r\n,]/)[0].trim()] : []);
+    const hasHeader = headerKeys.some((k) => ["mac", "name"].includes(k.trim().toLowerCase()));
+    if (hasHeader) {
+      return lines.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => {
+        const key = k.trim().toLowerCase();
+        return [key, key === "mac" ? normalizeMac(v) : v];
+      })));
+    }
+    // No header: parseCSV consumed the first line as one, so put it back.
+    const firstCells = [headerKeys[0]].concat(lines.map((row) => Object.values(row)[0]));
+    return firstCells
+      .map((cell) => String(cell || "").trim())
+      .filter(Boolean)
+      .map((cell) => {
+        const mac = normalizeMac(cell);
+        return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac) ? { mac } : { name: cell };
+      });
+  }
+
   function updateSelectedCount() {
     document.getElementById("selectedCountPreflight").textContent = state.selected.size;
     document.getElementById("selectedCountExecute").textContent = state.selected.size;
@@ -527,10 +615,22 @@
   document.getElementById("btnLoadAps").addEventListener("click", async () => {
     try {
       requireAos8();
-      const data = await api("GET", "/api/aos8/aps", { params: { session_id: state.aos8SessionId } });
-      state.aps = data.tracked || [];
-      renderApTable();
-      markStepDone("inventory", state.aps.length > 0);
+      const scope = state.listScope;
+      const before = new Set(state.aps.map((ap) => ap.mac));
+      // With an imported working list, ask the proxy agent to only pull those APs
+      // from the controller, so the rest of its AP database stays out of this migration.
+      const data = scope
+        ? await api("POST", "/api/aos8/aps", {
+            params: { session_id: state.aos8SessionId },
+            body: { only_macs: Array.from(scope.macs), only_names: Array.from(scope.names) },
+          })
+        : await api("GET", "/api/aos8/aps", { params: { session_id: state.aos8SessionId } });
+      const tracked = data.tracked || [];
+      if (scope) {
+        // APs listed by name only show up here for the first time -- select them like the rest of the file.
+        tracked.filter(inListScope).forEach((ap) => { if (!before.has(ap.mac)) state.selected.add(ap.mac); });
+      }
+      setApList(tracked);
       syncTopologyWarning();
     } catch (err) {
       alert(err.message);
@@ -557,14 +657,43 @@
     if (!file) return;
     try {
       const text = await file.text();
-      const rows = parseCSV(text);
-      if (!rows.length) throw new Error("CSV had no data rows.");
-      const data = await api("POST", "/api/tracking/import", { body: { rows } });
-      setStatus("csvImportStatus", `Imported ${data.imported} AP(s)${data.errors.length ? `, ${data.errors.length} row(s) skipped (missing mac)` : ""}.`, data.errors.length ? "error" : "ok");
+      const rows = parseApListFile(text);
+      if (!rows.length) throw new Error("File had no AP rows.");
+      const useAsWorkingList = document.getElementById("csvImportAsWorkingList").checked;
+      // Rows with a mac go into the tracking store. Rows with only a name can't (mac is
+      // the row key) -- as a working list they're matched against tracked/controller APs.
+      const macRows = rows.filter((r) => r.mac);
+      const nameOnly = rows.filter((r) => !r.mac && (r.name || "").trim()).map((r) => r.name.trim());
+      const blank = rows.length - macRows.length - nameOnly.length;
+      if (!useAsWorkingList && !macRows.length) throw new Error("No row has a mac. Rows with only a name need \"Use the file as my working list\" ticked.");
+      const data = macRows.length
+        ? await api("POST", "/api/tracking/import", { body: { rows: macRows } })
+        : { imported: 0, errors: [], macs: [] };
+      const skipped = data.errors.length + blank + (useAsWorkingList ? 0 : nameOnly.length);
+      const skippedText = skipped ? ` ${skipped} row(s) skipped.` : "";
+      if (useAsWorkingList) {
+        state.listScope = {
+          macs: new Set((data.macs || macRows.map((r) => r.mac)).map(normalizeMac)),
+          names: new Set(nameOnly.map((n) => n.toLowerCase())),
+          filename: file.name,
+        };
+        state.selected.clear();
+      } else {
+        state.listScope = null;
+      }
       const tracked = await api("GET", "/api/tracking", {});
-      state.aps = tracked;
-      renderApTable();
-      markStepDone("inventory", state.aps.length > 0);
+      if (useAsWorkingList) tracked.filter(inListScope).forEach((ap) => state.selected.add(ap.mac));
+      setApList(tracked);
+      if (useAsWorkingList) {
+        const missing = unresolvedListNames().length;
+        setStatus(
+          "csvImportStatus",
+          `Working list set to the ${state.aps.length} AP(s) from ${file.name}, all selected.${missing ? ` ${missing} name(s) not matched yet — refresh from the controller.` : ""}${skippedText}`,
+          skipped || missing ? "error" : "ok"
+        );
+      } else {
+        setStatus("csvImportStatus", `Imported ${data.imported} AP(s) into the full list.${skippedText}`, skipped ? "error" : "ok");
+      }
     } catch (err) {
       setStatus("csvImportStatus", `Import failed: ${err.message}`, "error");
     } finally {

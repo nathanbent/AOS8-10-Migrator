@@ -384,12 +384,25 @@ correct per-AP action for each one:
 
 Every data table (AP Inventory, Tracking, unassigned-APs list on Site Assignment) has
 an **Export CSV** button producing a real file download with the same columns as the
-tracking store. AP Inventory also has **Import CSV**, which seeds/merges the tracking
-store from a hand-edited or externally-exported CSV — useful for planning a migration
-offline, entirely before connecting to a controller. Expected columns: `mac` (required
-— the row key), plus any of `name`, `ap_group`, `state`, `notes`, `md_ip`, `md_name`,
-`md_config_path`, `serial`, `central_site_id`, `ap_ip` (all optional; unknown extra
-columns are ignored, so you can keep your own notes columns in the same file). CSV
+tracking store. AP Inventory also has **Import CSV**, which takes a hand-edited or
+externally-exported list of APs. By default the file becomes your **working list**:
+the inventory shows and selects only the APs in the file, every other tracked AP is
+hidden and dropped from the selection, and **Refresh from controller** only pulls
+details for the listed APs (the rest of the controller's AP database is left out of
+the tracking store). "Show all tracked APs" goes back to the full list. Untick "Use
+the file as my working list" to merge the file into the full list instead — useful
+for planning a migration offline, before connecting to a controller.
+
+Expected columns: `mac` and/or `name` to identify each AP, plus any of `ap_group`,
+`state`, `notes`, `md_ip`, `md_name`, `md_config_path`, `serial`, `central_site_id`,
+`ap_ip` (all optional; unknown extra columns are ignored, so you can keep your own
+notes columns in the same file). A plain file with no header and one MAC or AP name
+per line also works. MACs can be written `aa:bb:cc:dd:ee:ff`, `AA-BB-CC-DD-EE-FF`,
+`aabb.ccdd.eeff` or `AABBCCDDEEFF`. Rows with only a name are matched against the
+controller's AP database on the next refresh (name-only rows are skipped in merge
+mode, since `mac` is the tracking store's row key). A list with only MACs or names
+carries no controller details, so load topology and refresh from the controller
+before converting — otherwise actions fall back to targeting `/md`. CSV
 parsing/writing is hand-rolled in `docs/assets/app.js` (RFC4180-ish, handles quoted
 fields with embedded commas) — no external library, so the page stays dependency-free
 and works offline once loaded.
