@@ -457,7 +457,7 @@
     tbody.innerHTML = "";
     state.topology.forEach((sw) => {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${sw.name || ""}</td><td>${sw.ip || ""}</td><td>${sw.location || ""}</td><td>${sw.type || ""}</td><td>${sw.status || ""}</td><td>${sw.model || ""}</td><td>${sw.version || ""}</td><td>${firmwareBadge(sw.firmware_ok)}</td>`;
+      tr.innerHTML = `<td>${sw.name || ""}</td><td>${sw.ip || ""}</td><td>${sw.location || ""}</td><td>${sw.config_path || "<span class='status-line error'>not found — uses /md</span>"}</td><td>${sw.type || ""}</td><td>${sw.status || ""}</td><td>${sw.model || ""}</td><td>${sw.version || ""}</td><td>${firmwareBadge(sw.firmware_ok)}</td>`;
       tbody.appendChild(tr);
     });
     syncTopologyWarning();

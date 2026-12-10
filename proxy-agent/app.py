@@ -330,8 +330,80 @@ def aos8_topology_view():
                 "firmware_ok": _meets_min_firmware(_first(row, "Version", "Firmware Version", "Software Version")),
             }
         )
+    _attach_config_paths(client, switches)
     aos8_topology[session_id] = switches
     return jsonify({"raw": data, "switches": switches})
+
+
+def _find_rows_with_key(data, key):
+    """First list of dicts, anywhere in a showcommand response, whose rows have `key`."""
+    if isinstance(data, dict):
+        for value in data.values():
+            found = _find_rows_with_key(value, key)
+            if found:
+                return found
+    elif isinstance(data, list) and data and isinstance(data[0], dict):
+        if any(str(k).lower() == key.lower() for k in data[0]):
+            return data
+    return []
+
+
+def _attach_config_paths(client, switches):
+    """Work out each controller's hierarchy node (its REST config_path) and store it
+    as switch["config_path"].
+
+    `show switches` does NOT contain it: its "Location" column is the device's
+    free-text syslocation (factory default "Building1.floor1"), which earlier versions
+    of this tool wrongly sent as config_path. The node paths come from
+    `show configuration node-hierarchy`, whose Device rows look like
+    "/md/<group>/<device-mac>  Device  <hostname>" -- matched here by hostname.
+    The controller we're logged into (type master/standalone) is its own "/mm/mynode".
+    UNVERIFIED JSON key names for this showcommand; anything unmatched is left
+    without a config_path and falls back to "/md" as before."""
+    try:
+        data = client.show_command(endpoints["aos8"].get("show_node_hierarchy_command", "show configuration node-hierarchy"), config_path="/mm")
+        nodes = _find_rows_with_key(data, "Config Node")
+    except Exception as exc:  # noqa: BLE001
+        debug_log.event("Topology", f"Couldn't read the configuration node hierarchy: {exc}", level="warning")
+        nodes = []
+    by_name = {}
+    for node in nodes:
+        if str(_first(node, "Type", default="")).strip().lower() == "device":
+            by_name[str(_first(node, "Name", default="")).strip().lower()] = _first(node, "Config Node")
+    for switch in switches:
+        name = str(switch.get("name") or "").strip().lower()
+        kind = str(switch.get("type") or "").strip().lower()
+        if name and by_name.get(name):
+            switch["config_path"] = by_name[name]
+        elif kind in ("master", "standalone"):
+            switch["config_path"] = "/mm/mynode"
+        else:
+            switch["config_path"] = None
+            debug_log.event(
+                "Topology", f"No configuration node found for controller {switch.get('name') or switch.get('ip')}; AP actions for it will target /md", level="warning"
+            )
+
+
+def _controller_refusal(result):
+    """AOS8 answers HTTP 200 even when it refuses a command, reporting the failure
+    inside the body as {"_global_result": {"status": <non-zero>, "status_str": ...}}
+    (and/or a per-object "_result"). Return that message, or None on success."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("_global_result", "_result") and isinstance(value, dict):
+                    if str(value.get("status", 0)) not in ("0", "None"):
+                        found.append(str(value.get("status_str") or f"status {value.get('status')}"))
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(result)
+    return "; ".join(dict.fromkeys(found)) or None
 
 
 def _md_config_path_for_ip(session_id, switch_ip):
@@ -340,8 +412,8 @@ def _md_config_path_for_ip(session_id, switch_ip):
     Falls back to "/md" if topology hasn't been fetched yet or the IP isn't found --
     call GET /api/aos8/topology first for accurate per-MD targeting."""
     for switch in aos8_topology.get(session_id, []):
-        if switch.get("ip") == switch_ip and switch.get("location"):
-            return switch["location"], switch.get("name")
+        if switch.get("ip") == switch_ip:
+            return switch.get("config_path") or "/md", switch.get("name")
     return "/md", None
 
 
@@ -471,12 +543,20 @@ def _convert_action(action_key, session_id, groups, build_payload):
             entry = {"config_path": config_path, "ap_names": ap_names, "sent_ap_names": sent_names}
             try:
                 result = client.post_path(endpoints["aos8"][action_key], build_payload(sent_names), config_path=config_path)
+                refusal = _controller_refusal(result)
+                if refusal:
+                    raise RuntimeError(f"controller refused the command: {refusal}")
                 results.append({**entry, "result": result})
                 debug_log.event(
                     "Convert", f"{action_key} @ {config_path} succeeded for {len(sent_names)} AP(s): {sent_names}", level="success"
                 )
             except Exception as exc:  # noqa: BLE001
                 results.append({**entry, "error": str(exc)})
+                # The callers mark APs pre_validated/converting before the call runs;
+                # don't leave them looking in-flight when the controller said no.
+                if action_key in ("ap_convert_prevalidate", "ap_convert_active"):
+                    for mac in ap_names:
+                        store.set_state(mac, "failed", notes=f"{action_key}: {exc}"[:300])
                 debug_log.event("Convert", f"{action_key} @ {config_path} FAILED for {sent_names}: {exc}", level="error")
         return jsonify({"groups": results})
     finally:
