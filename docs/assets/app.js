@@ -449,19 +449,23 @@
     }
   });
 
+  async function loadTopology() {
+    requireAos8();
+    const data = await api("GET", "/api/aos8/topology", { params: { session_id: state.aos8SessionId } });
+    state.topology = data.switches || [];
+    const tbody = document.getElementById("topologyTableBody");
+    tbody.innerHTML = "";
+    state.topology.forEach((sw) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${sw.name || ""}</td><td>${sw.ip || ""}</td><td>${sw.location || ""}</td><td>${sw.type || ""}</td><td>${sw.status || ""}</td><td>${sw.model || ""}</td><td>${sw.version || ""}</td><td>${firmwareBadge(sw.firmware_ok)}</td>`;
+      tbody.appendChild(tr);
+    });
+    syncTopologyWarning();
+  }
+
   document.getElementById("btnLoadTopology").addEventListener("click", async () => {
     try {
-      requireAos8();
-      const data = await api("GET", "/api/aos8/topology", { params: { session_id: state.aos8SessionId } });
-      state.topology = data.switches || [];
-      const tbody = document.getElementById("topologyTableBody");
-      tbody.innerHTML = "";
-      state.topology.forEach((sw) => {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td>${sw.name || ""}</td><td>${sw.ip || ""}</td><td>${sw.location || ""}</td><td>${sw.type || ""}</td><td>${sw.status || ""}</td><td>${sw.model || ""}</td><td>${sw.version || ""}</td><td>${firmwareBadge(sw.firmware_ok)}</td>`;
-        tbody.appendChild(tr);
-      });
-      syncTopologyWarning();
+      await loadTopology();
     } catch (err) {
       alert(err.message);
     }
@@ -531,18 +535,32 @@
     return /^[0-9a-f]{12}$/.test(digits) ? digits.match(/.{2}/g).join(":") : text;
   }
 
+  const lower = (v) => String(v || "").trim().toLowerCase();
+
   function inListScope(ap) {
     const scope = state.listScope;
     if (!scope) return true;
-    return scope.macs.has(normalizeMac(ap.mac)) || scope.names.has(String(ap.name || "").trim().toLowerCase());
+    return scope.macs.has(normalizeMac(ap.mac)) || scope.names.has(lower(ap.name)) || scope.serials.has(lower(ap.serial));
   }
 
-  /** Names from the imported file that don't match any tracked AP yet -- they can
-   * only be resolved to a MAC by refreshing from the controller. */
-  function unresolvedListNames() {
+  /** Lines of the imported file that don't match any AP in the table yet. Entries
+   * given only by name or serial stay here until the controller has been asked
+   * about them -- and for good if the controller doesn't know them either. */
+  function unresolvedListEntries() {
     if (!state.listScope) return [];
-    const have = new Set(state.aps.map((ap) => String(ap.name || "").trim().toLowerCase()));
-    return Array.from(state.listScope.names).filter((n) => !have.has(n));
+    const macs = new Set(state.aps.map((ap) => normalizeMac(ap.mac)));
+    const names = new Set(state.aps.map((ap) => lower(ap.name)));
+    const serials = new Set(state.aps.map((ap) => lower(ap.serial)));
+    return state.listScope.entries
+      .filter((e) => !((e.mac && macs.has(e.mac)) || (e.name && names.has(e.name)) || (e.serial && serials.has(e.serial))))
+      .map((e) => e.label);
+  }
+
+  /** APs in the working list the controller hasn't supplied details for -- without
+   * a name the controller can't be told which AP to convert, and without an anchor
+   * controller path the action lands on the wrong device. */
+  function listApsMissingControllerDetails() {
+    return state.aps.filter((ap) => !ap.name || !ap.md_ip);
   }
 
   /** Single place state.aps gets replaced. With an imported working list active,
@@ -565,10 +583,14 @@
     const scope = state.listScope;
     banner.hidden = !scope;
     if (!scope) return;
-    const missing = unresolvedListNames();
+    const missing = unresolvedListEntries();
+    const noDetails = listApsMissingControllerDetails();
     let text = `Working list: ${state.aps.length} AP(s) from ${scope.filename}. Every other AP is hidden and can't be selected or converted.`;
     if (missing.length) {
-      text += ` ${missing.length} AP name(s) from the file aren't matched yet — use "Refresh from controller" to look them up: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", …" : ""}`;
+      text += ` ${missing.length} entr${missing.length === 1 ? "y" : "ies"} from the file ${scope.lookedUp ? "not found on the controller" : "not looked up yet — connect and use \"Refresh from controller\""}: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", …" : ""}.`;
+    }
+    if (noDetails.length) {
+      text += ` ${noDetails.length} AP(s) have no name or controller from the controller's AP database${scope.lookedUp ? " — the controller didn't report them" : " yet"}, so they can't be converted: ${noDetails.slice(0, 10).map((ap) => ap.name || ap.mac).join(", ")}${noDetails.length > 10 ? ", …" : ""}.`;
     }
     document.getElementById("listScopeText").textContent = text;
   }
@@ -584,27 +606,67 @@
     }
   });
 
-  /** Accepts a real CSV (header row with at least "mac" or "name", any letter case)
-   * or a bare one-per-line list of MACs / AP names with no header at all. */
+  // Column headings people actually use, mapped to this tool's field names. Compared
+  // with case, spaces and punctuation removed ("AP Name", "ap_name", "Serial #" ...).
+  const HEADER_ALIASES = {
+    mac: "mac", macaddress: "mac", wiredmac: "mac", wiredmacaddress: "mac", apmac: "mac", apwiredmacaddress: "mac", ethernetmac: "mac",
+    name: "name", apname: "name", hostname: "name", devicename: "name", ap: "name",
+    serial: "serial", serialnumber: "serial", apserial: "serial", apserialnumber: "serial", serialno: "serial", sn: "serial",
+    group: "ap_group", apgroup: "ap_group",
+  };
+  const fieldForHeader = (h) => HEADER_ALIASES[h.toLowerCase().replace(/[^a-z0-9]/g, "")] || h.trim().toLowerCase();
+  const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+
+  /** Accepts a real CSV (header row with a MAC, AP name and/or serial number column)
+   * or a bare one-per-line list of MACs / AP names / serial numbers with no header. */
   function parseApListFile(text) {
     const lines = parseCSV(text.replace(/^\uFEFF/, ""));
     const headerKeys = lines.length ? Object.keys(lines[0]) : (text.trim() ? [text.trim().split(/[\r\n,]/)[0].trim()] : []);
-    const hasHeader = headerKeys.some((k) => ["mac", "name"].includes(k.trim().toLowerCase()));
+    const hasHeader = headerKeys.some((k) => ["mac", "name", "serial"].includes(fieldForHeader(k)));
     if (hasHeader) {
-      return lines.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => {
-        const key = k.trim().toLowerCase();
-        return [key, key === "mac" ? normalizeMac(v) : v];
-      })));
+      return lines.map((row) => {
+        const out = {};
+        Object.entries(row).forEach(([k, v]) => {
+          const key = fieldForHeader(k);
+          const value = key === "mac" ? normalizeMac(v) : String(v || "").trim();
+          if (value || !(key in out)) out[key] = value;
+        });
+        return out;
+      });
     }
-    // No header: parseCSV consumed the first line as one, so put it back.
+    // No header: parseCSV consumed the first line as one, so put it back. A value
+    // that isn't a MAC could be a name or a serial number -- "ident" matches either.
     const firstCells = [headerKeys[0]].concat(lines.map((row) => Object.values(row)[0]));
     return firstCells
       .map((cell) => String(cell || "").trim())
       .filter(Boolean)
       .map((cell) => {
         const mac = normalizeMac(cell);
-        return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac) ? { mac } : { name: cell };
+        return MAC_RE.test(mac) ? { mac } : { ident: cell };
       });
+  }
+
+  /** Pull the AP database from the controller. With an imported working list active
+   * only the listed APs are fetched (matched by MAC, name or serial number), so the
+   * rest of the controller's AP database stays out of this migration. */
+  async function refreshFromController() {
+    requireAos8();
+    const scope = state.listScope;
+    const before = new Set(state.aps.map((ap) => ap.mac));
+    const data = scope
+      ? await api("POST", "/api/aos8/aps", {
+          params: { session_id: state.aos8SessionId },
+          body: { only_macs: Array.from(scope.macs), only_names: Array.from(scope.names), only_serials: Array.from(scope.serials) },
+        })
+      : await api("GET", "/api/aos8/aps", { params: { session_id: state.aos8SessionId } });
+    const tracked = data.tracked || [];
+    if (scope) {
+      scope.lookedUp = true;
+      // APs listed by name or serial only show up here for the first time -- select them like the rest of the file.
+      tracked.filter(inListScope).forEach((ap) => { if (!before.has(ap.mac)) state.selected.add(ap.mac); });
+    }
+    setApList(tracked);
+    syncTopologyWarning();
   }
 
   function updateSelectedCount() {
@@ -614,24 +676,7 @@
 
   document.getElementById("btnLoadAps").addEventListener("click", async () => {
     try {
-      requireAos8();
-      const scope = state.listScope;
-      const before = new Set(state.aps.map((ap) => ap.mac));
-      // With an imported working list, ask the proxy agent to only pull those APs
-      // from the controller, so the rest of its AP database stays out of this migration.
-      const data = scope
-        ? await api("POST", "/api/aos8/aps", {
-            params: { session_id: state.aos8SessionId },
-            body: { only_macs: Array.from(scope.macs), only_names: Array.from(scope.names) },
-          })
-        : await api("GET", "/api/aos8/aps", { params: { session_id: state.aos8SessionId } });
-      const tracked = data.tracked || [];
-      if (scope) {
-        // APs listed by name only show up here for the first time -- select them like the rest of the file.
-        tracked.filter(inListScope).forEach((ap) => { if (!before.has(ap.mac)) state.selected.add(ap.mac); });
-      }
-      setApList(tracked);
-      syncTopologyWarning();
+      await refreshFromController();
     } catch (err) {
       alert(err.message);
     }
@@ -660,22 +705,34 @@
       const rows = parseApListFile(text);
       if (!rows.length) throw new Error("File had no AP rows.");
       const useAsWorkingList = document.getElementById("csvImportAsWorkingList").checked;
-      // Rows with a mac go into the tracking store. Rows with only a name can't (mac is
-      // the row key) -- as a working list they're matched against tracked/controller APs.
+      // Rows with a mac go into the tracking store. Rows identified only by name or
+      // serial number can't (mac is the row key) -- as a working list they're matched
+      // against the controller's AP database instead.
       const macRows = rows.filter((r) => r.mac);
-      const nameOnly = rows.filter((r) => !r.mac && (r.name || "").trim()).map((r) => r.name.trim());
-      const blank = rows.length - macRows.length - nameOnly.length;
-      if (!useAsWorkingList && !macRows.length) throw new Error("No row has a mac. Rows with only a name need \"Use the file as my working list\" ticked.");
+      const lookupRows = rows.filter((r) => !r.mac && (r.name || r.serial || r.ident));
+      const blank = rows.length - macRows.length - lookupRows.length;
+      if (!useAsWorkingList && !macRows.length) throw new Error("No row has a MAC. Rows with only a name or serial number need \"Use the file as my working list\" ticked.");
       const data = macRows.length
         ? await api("POST", "/api/tracking/import", { body: { rows: macRows } })
         : { imported: 0, errors: [], macs: [] };
-      const skipped = data.errors.length + blank + (useAsWorkingList ? 0 : nameOnly.length);
+      const skipped = data.errors.length + blank + (useAsWorkingList ? 0 : lookupRows.length);
       const skippedText = skipped ? ` ${skipped} row(s) skipped.` : "";
       if (useAsWorkingList) {
+        const entries = rows
+          .map((r) => ({
+            label: r.name || r.serial || r.ident || r.mac,
+            mac: r.mac ? normalizeMac(r.mac) : "",
+            name: lower(r.name || r.ident),
+            serial: lower(r.serial || r.ident),
+          }))
+          .filter((e) => e.label);
         state.listScope = {
-          macs: new Set((data.macs || macRows.map((r) => r.mac)).map(normalizeMac)),
-          names: new Set(nameOnly.map((n) => n.toLowerCase())),
+          macs: new Set(entries.map((e) => e.mac).filter(Boolean)),
+          names: new Set(entries.map((e) => e.name).filter(Boolean)),
+          serials: new Set(entries.map((e) => e.serial).filter(Boolean)),
+          entries,
           filename: file.name,
+          lookedUp: false,
         };
         state.selected.clear();
       } else {
@@ -684,16 +741,32 @@
       const tracked = await api("GET", "/api/tracking", {});
       if (useAsWorkingList) tracked.filter(inListScope).forEach((ap) => state.selected.add(ap.mac));
       setApList(tracked);
-      if (useAsWorkingList) {
-        const missing = unresolvedListNames().length;
-        setStatus(
-          "csvImportStatus",
-          `Working list set to the ${state.aps.length} AP(s) from ${file.name}, all selected.${missing ? ` ${missing} name(s) not matched yet — refresh from the controller.` : ""}${skippedText}`,
-          skipped || missing ? "error" : "ok"
-        );
-      } else {
+      if (!useAsWorkingList) {
         setStatus("csvImportStatus", `Imported ${data.imported} AP(s) into the full list.${skippedText}`, skipped ? "error" : "ok");
+        return;
       }
+      // A list only says WHICH APs; the controller knows each one's name, serial and
+      // anchor controller, which conversion needs. Look them up straight away when connected.
+      let lookupNote = " Not connected to the controller, so nothing was looked up — connect, then use \"Refresh from controller\".";
+      let lookupFailed = !state.aos8SessionId;
+      if (state.aos8SessionId) {
+        setStatus("csvImportStatus", `Looking up the APs from ${file.name} on the controller…`, "");
+        try {
+          if (!document.getElementById("standaloneController").checked && !state.topology.length) await loadTopology();
+          await refreshFromController();
+          lookupNote = " Details looked up on the controller.";
+        } catch (err) {
+          lookupFailed = true;
+          lookupNote = ` Looking them up on the controller failed: ${err.message}`;
+        }
+      }
+      const missing = unresolvedListEntries().length;
+      const noDetails = listApsMissingControllerDetails().length;
+      setStatus(
+        "csvImportStatus",
+        `Working list set to ${state.aps.length} AP(s) from ${file.name}, all selected.${lookupNote}${missing ? ` ${missing} entr${missing === 1 ? "y" : "ies"} not matched.` : ""}${noDetails ? ` ${noDetails} AP(s) without controller details.` : ""}${skippedText}`,
+        skipped || missing || noDetails || lookupFailed ? "error" : "ok"
+      );
     } catch (err) {
       setStatus("csvImportStatus", `Import failed: ${err.message}`, "error");
     } finally {
@@ -725,7 +798,7 @@
 
   function logGroupResults(logId, label, groups) {
     (groups.groups || []).forEach((g) => {
-      appendLog(logId, `${label} @ ${g.config_path} (${g.ap_names.length} AP): ${g.error ? "ERROR " + g.error : JSON.stringify(g.result, null, 2)}`);
+      appendLog(logId, `${label} @ ${g.config_path} (${g.ap_names.length} AP${g.sent_ap_names ? ": " + g.sent_ap_names.join(", ") : ""}): ${g.error ? "ERROR " + g.error : JSON.stringify(g.result, null, 2)}`);
     });
   }
 

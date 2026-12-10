@@ -232,7 +232,7 @@
           <button class="secondary" id="btnExportApsCsv">Export CSV</button>
         </div>
         <label class="hint"><input type="checkbox" id="csvImportAsWorkingList" checked /> Use the file as my working list &mdash; show and select <strong>only</strong> the APs in it. Untick to merge the file into the full list instead.</label>
-        <p class="hint">CSV columns: <code>mac</code> and/or <code>name</code> to identify each AP, plus any of <code>ap_group, state, notes, md_ip, md_name, md_config_path, serial, central_site_id, ap_ip, model</code> &mdash; all optional. Unknown extra columns are ignored. A plain list with no header, one MAC or AP name per line, works too. APs listed by name only are matched when you refresh from the controller.</p>
+        <p class="hint">Identify each AP by a <code>mac</code>, <code>name</code> or <code>serial</code> column (headings like "AP Name", "Serial Number" or "MAC Address" are recognised). Optional extra columns: <code>ap_group, state, notes, md_ip, md_name, md_config_path, central_site_id, ap_ip, model</code>; anything else is ignored. A plain list with no header, one MAC, AP name or serial number per line, works too. When you're connected, the listed APs are looked up on the controller straight after the import.</p>
         <div class="status-line" id="csvImportStatus"></div>
       </div>
 

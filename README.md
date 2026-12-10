@@ -396,16 +396,22 @@ the tracking store). "Show all tracked APs" goes back to the full list. Untick "
 the file as my working list" to merge the file into the full list instead — useful
 for planning a migration offline, before connecting to a controller.
 
-Expected columns: `mac` and/or `name` to identify each AP, plus any of `ap_group`,
-`state`, `notes`, `md_ip`, `md_name`, `md_config_path`, `serial`, `central_site_id`,
-`ap_ip` (all optional; unknown extra columns are ignored, so you can keep your own
-notes columns in the same file). A plain file with no header and one MAC or AP name
-per line also works. MACs can be written `aa:bb:cc:dd:ee:ff`, `AA-BB-CC-DD-EE-FF`,
-`aabb.ccdd.eeff` or `AABBCCDDEEFF`. Rows with only a name are matched against the
-controller's AP database on the next refresh (name-only rows are skipped in merge
-mode, since `mac` is the tracking store's row key). A list with only MACs or names
-carries no controller details, so load topology and refresh from the controller
-before converting — otherwise actions fall back to targeting `/md`. CSV
+Identify each AP with a `mac`, `name` or `serial` column — headings such as "AP Name",
+"Serial Number" or "MAC Address" are recognised. Optional extra columns: `ap_group`,
+`state`, `notes`, `md_ip`, `md_name`, `md_config_path`, `central_site_id`, `ap_ip`;
+anything else is ignored, so you can keep your own notes columns in the same file. A
+plain file with no header and one MAC, AP name or serial number per line also works.
+MACs can be written `aa:bb:cc:dd:ee:ff`, `AA-BB-CC-DD-EE-FF`, `aabb.ccdd.eeff` or
+`AABBCCDDEEFF`.
+
+When an AOS8 session is connected, importing a working list immediately loads the
+topology (unless "standalone controller" is ticked) and looks the listed APs up in the
+controller's AP database, filling in each one's name, serial, MAC and anchor
+controller. Entries the controller doesn't know are named in the banner. Rows given
+only by name or serial are skipped in merge mode, since `mac` is the tracking store's
+row key. The `ap convert` calls send each AP's **name** to the controller (the CLI
+form is `ap convert add ap-name <name>`), looked up from the tracking store by MAC.
+CSV
 parsing/writing is hand-rolled in `docs/assets/app.js` (RFC4180-ish, handles quoted
 fields with embedded commas) — no external library, so the page stays dependency-free
 and works offline once loaded.

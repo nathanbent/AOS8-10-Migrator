@@ -348,17 +348,19 @@ def _md_config_path_for_ip(session_id, switch_ip):
 @app.route("/api/aos8/aps", methods=["GET", "POST"])
 def aos8_aps():
     """GET loads every AP the controller reports into the tracking store. POST does
-    the same but takes a JSON body of {"only_macs": [...], "only_names": [...]} and
+    the same but takes a JSON body of {"only_macs": [...], "only_names": [...],
+    "only_serials": [...]} (an AP matching any one of them is on the list) and
     then only touches APs on that list -- used when the GUI's working list is an
     imported file, so refreshing from the controller fills in details for those APs
     without pulling the rest of the controller's AP database into the migration."""
     session_id = request.args.get("session_id")
-    only_macs = only_names = None
+    only_macs = only_names = only_serials = None
     if request.method == "POST":
         body = request.get_json(force=True, silent=True) or {}
-        if "only_macs" in body or "only_names" in body:
+        if any(key in body for key in ("only_macs", "only_names", "only_serials")):
             only_macs = {store.normalize_mac(m) for m in body.get("only_macs") or []}
             only_names = {str(n).strip().lower() for n in body.get("only_names") or []}
+            only_serials = {str(n).strip().lower() for n in body.get("only_serials") or []}
     try:
         client = _aos8_client(session_id)
     except KeyError as exc:
@@ -380,7 +382,13 @@ def aos8_aps():
             continue
         mac = store.normalize_mac(mac) if only_macs is not None else mac
         ap_name = _first(row, "Name", "AP Name")
-        if only_macs is not None and mac not in only_macs and str(ap_name or "").strip().lower() not in only_names:
+        ap_serial = _first(row, "AP Serial #", "Serial #", "Serial", "Serial Number")
+        if (
+            only_macs is not None
+            and mac not in only_macs
+            and str(ap_name or "").strip().lower() not in only_names
+            and str(ap_serial or "").strip().lower() not in only_serials
+        ):
             continue
         switch_ip = _first(row, "Switch IP", "Switch IP Address", "Switch IP Addr")
         md_config_path, md_name = _md_config_path_for_ip(session_id, switch_ip) if switch_ip else ("/md", None)
@@ -391,7 +399,7 @@ def aos8_aps():
             md_ip=switch_ip,
             md_name=md_name,
             md_config_path=md_config_path,
-            serial=_first(row, "AP Serial #", "Serial #", "Serial", "Serial Number"),
+            serial=ap_serial,
             # The AP's OWN management IP -- distinct from switch_ip (its anchor MD's IP).
             # This is what rollback SSHes into. Note it can go stale: once an AP converts
             # to AOS10 it gets a new DHCP lease, so this pre-migration value may no longer
@@ -446,15 +454,30 @@ def _convert_action(action_key, session_id, groups, build_payload):
         for group in groups:
             config_path = group.get("config_path") or "/md"
             ap_names = group.get("ap_names", [])
-            try:
-                result = client.post_path(endpoints["aos8"][action_key], build_payload(ap_names), config_path=config_path)
-                results.append({"config_path": config_path, "ap_names": ap_names, "result": result})
+            # The GUI identifies APs by MAC (the tracking store's row key), but the
+            # controller's `ap convert add ap-name <name>` takes the AP's NAME, so
+            # translate here. An AP with no tracked name is sent as its MAC and
+            # flagged -- refresh the inventory from the controller to pick its name up.
+            sent_names, no_name = [], []
+            for mac in ap_names:
+                name = ((store.get_ap(mac) or {}).get("name") or "").strip()
+                sent_names.append(name or mac)
+                if not name:
+                    no_name.append(mac)
+            if no_name:
                 debug_log.event(
-                    "Convert", f"{action_key} @ {config_path} succeeded for {len(ap_names)} AP(s): {ap_names}", level="success"
+                    "Convert", f"{action_key} @ {config_path}: no AP name tracked for {no_name}, sending the MAC instead", level="warning"
+                )
+            entry = {"config_path": config_path, "ap_names": ap_names, "sent_ap_names": sent_names}
+            try:
+                result = client.post_path(endpoints["aos8"][action_key], build_payload(sent_names), config_path=config_path)
+                results.append({**entry, "result": result})
+                debug_log.event(
+                    "Convert", f"{action_key} @ {config_path} succeeded for {len(sent_names)} AP(s): {sent_names}", level="success"
                 )
             except Exception as exc:  # noqa: BLE001
-                results.append({"config_path": config_path, "ap_names": ap_names, "error": str(exc)})
-                debug_log.event("Convert", f"{action_key} @ {config_path} FAILED for {ap_names}: {exc}", level="error")
+                results.append({**entry, "error": str(exc)})
+                debug_log.event("Convert", f"{action_key} @ {config_path} FAILED for {sent_names}: {exc}", level="error")
         return jsonify({"groups": results})
     finally:
         lock.__exit__(None, None, None)
