@@ -172,7 +172,7 @@ to be undone, tracking is available any time.
 | 1 | Connect | Logs into AOS8, Central, and (optionally) sets AP SSH creds for rollback | `POST /v1/api/login`, Central OAuth2 |
 | 2 | AP inventory | Loads topology, then builds the AP database — live or from a CSV | `show switches`, `show ap database long` |
 | 3 | Pre-flight checks | Stages APs, pre-validates licensing/group, tests the firmware source | `ap convert add`, `ap convert pre-validate` |
-| 4 | Execute conversion | Reboots the selected APs into AOS10 | `ap convert active ... server/local-flash ...` |
+| 4 | Execute conversion | Reboots the selected APs into AOS10 | `ap convert active ... server/local-flash/activate ...` |
 | 5 | Verify in Central | Confirms online status, name, and site match | Central device inventory |
 | 6 | Assign to site | Places a converted-but-unassigned AP into its target site | `POST /central/v2/sites/associate` |
 | &mdash; | Rollback *(optional)* | Cancels in-flight jobs, or SSHes to already-converted APs and reverts them | `ap convert cancel` / `convert-aos-ap cap <controller>` |
@@ -266,6 +266,14 @@ Before executing a conversion, the Convert & Rollback tab surfaces:
   results the response contains and shows each item's full raw content; if no array
   is found at all, it falls back to a note pointing at the raw JSON in the log below
   (now pretty-printed, not a single-line blob).
+- **Firmware source without hosting an image** — two delivery methods avoid running
+  your own server: **HPE cloud** sends HPE's documented
+  `server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP <image>`
+  form (you still type the image filename), and **Activate** sends
+  `ap convert active specific-aps activate` with no image details at all. HPE's
+  migration guide describes `activate` as available but not currently recommended, so
+  try it on a single AP first. The REST field used for it (`"activate": true`) is
+  UNVERIFIED, like the rest of the `ap convert` payloads.
 - **Firmware source reachability** — pick a delivery method (local-flash, or a
   tftp/ftp/http/https/scp server) and click "Test firmware source." This confirms the
   server/flash is *reachable*, not that the exact image file is present — AOS8 has no

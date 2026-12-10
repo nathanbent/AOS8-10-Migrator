@@ -526,6 +526,13 @@ def convert_execute():
             store.set_state(mac, "converting")
 
     def build_payload(ap_names):
+        if firmware.get("server_type") == "activate":
+            # `ap convert active specific-aps activate` -- the AP image is chosen and
+            # fetched through Aruba Activate, so there is no filename or server to
+            # send. HPE's migration guide calls this option "available but not
+            # currently recommended"; the AOS8 CLI reference lists it without comment.
+            # UNVERIFIED REST field name, like the rest of this payload.
+            return {"ap_names": ap_names, "mode": "specific-aps", "activate": True}
         payload = {"ap_names": ap_names, "mode": "specific-aps", "filename": firmware.get("filename")}
         if firmware.get("server_type") == "local-flash":
             payload["local_flash"] = firmware.get("filename")
@@ -686,6 +693,16 @@ def aos8_firmware_check():
                 }
             )
         return jsonify({"reachable": False, "error": f"None of the candidate storage commands worked: {'; '.join(errors)}"})
+
+    if server_type == "activate":
+        # Nothing to probe on a server of yours: the image comes through Activate, so
+        # the useful signal is whether Activate itself is reachable from here.
+        result = firmware_check.check_http("device.arubanetworks.com", use_https=True)
+        result["detail"] = (
+            "device.arubanetworks.com (Activate), checked from the proxy agent's network -- "
+            + str(result.get("detail") or result.get("error") or "")
+        )
+        return jsonify(result)
 
     result = firmware_check.check_firmware_source(
         server_type,

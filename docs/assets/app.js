@@ -940,9 +940,18 @@
     }
   });
 
+  // HPE's documented cloud source for AOS10 AP images (Migrating controller managed
+  // APs to AOS 10): `... server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP <image>`
+  const HPE_CLOUD_FIRMWARE = { host: "common.cloud.hpe.com", path: "ccssvc/ccs-system-firmware-registry/IAP" };
+
   function firmwareParams() {
+    const type = document.getElementById("fwServerType").value;
+    if (type === "activate") return { server_type: "activate" };
+    if (type === "hpe-cloud") {
+      return { server_type: "http", ...HPE_CLOUD_FIRMWARE, filename: document.getElementById("fwFilename").value.trim() };
+    }
     return {
-      server_type: document.getElementById("fwServerType").value,
+      server_type: type,
       host: document.getElementById("fwHost").value.trim(),
       port: document.getElementById("fwPort").value ? Number(document.getElementById("fwPort").value) : undefined,
       path: document.getElementById("fwPath").value.trim(),
@@ -951,6 +960,26 @@
       password: document.getElementById("fwPassword").value,
     };
   }
+
+  /** Grey out the fields the chosen delivery method doesn't use, so "Activate"
+   * visibly needs nothing and "HPE cloud" visibly needs only the image filename. */
+  function syncFirmwareFields() {
+    const type = document.getElementById("fwServerType").value;
+    const isActivate = type === "activate";
+    const isCloud = type === "hpe-cloud";
+    const noServer = isActivate || isCloud || type === "local-flash";
+    ["fwHost", "fwPort", "fwPath", "fwUsername", "fwPassword"].forEach((id) => {
+      document.getElementById(id).disabled = noServer;
+    });
+    const filename = document.getElementById("fwFilename");
+    filename.disabled = isActivate;
+    filename.required = !isActivate;
+    document.getElementById("fwFilenameRequired").hidden = isActivate;
+    document.getElementById("fwHostRequired").hidden = noServer;
+    document.getElementById("fwActivateNote").hidden = !isActivate;
+    document.getElementById("fwHpeCloudNote").hidden = !isCloud;
+  }
+  document.getElementById("fwServerType").addEventListener("change", syncFirmwareFields);
 
   document.getElementById("btnFirmwareCheck").addEventListener("click", async () => {
     const fw = firmwareParams();
@@ -1085,6 +1114,7 @@
       requireAos8();
       const groups = selectedGroups();
       const firmware = firmwareParams();
+      if (firmware.server_type !== "activate" && !firmware.filename) throw new Error("Enter the image filename in Step 3e (Firmware source), or choose Activate there.");
       const data = await api("POST", "/api/aos8/convert/execute", { body: { session_id: state.aos8SessionId, groups, firmware } });
       logGroupResults("convertLog", "Execute", data);
       startExecutePolling();
@@ -1489,6 +1519,7 @@
   restoreSession();
   restoreFields();
   syncCentralRegionFromUrl();
+  syncFirmwareFields();
   wirePersistedFields();
   armTrackingAutoRefresh(); // in case a saved auto-refresh interval was just restored
   pollDebugLog();
