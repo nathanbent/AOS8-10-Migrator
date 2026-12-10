@@ -25,16 +25,50 @@
     if (params) {
       Object.entries(params).forEach(([k, v]) => v !== undefined && v !== "" && url.searchParams.set(k, v));
     }
-    const resp = await fetch(url.toString(), {
-      method,
-      headers: body ? { "Content-Type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || `Request failed (${resp.status})`);
+    // Convert actions log in to each controller over SSH and type one command per
+    // AP, which can take a minute for a large batch. Lock the action buttons and say
+    // so while one runs -- a second click would only hit the per-AP lock.
+    const isConvertAction = method === "POST" && path.startsWith("/api/aos8/convert/");
+    if (isConvertAction) setConvertBusy(+1, path.split("/").pop());
+    try {
+      const resp = await fetch(url.toString(), {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `Request failed (${resp.status})`);
+      }
+      return data;
+    } finally {
+      if (isConvertAction) setConvertBusy(-1);
     }
-    return data;
+  }
+
+  const CONVERT_ACTION_BUTTONS = ["btnConvertAdd", "btnConvertPrevalidate", "btnConvertExecute", "btnConvertCancel", "btnConvertClearAll"];
+  let convertBusyCount = 0;
+  function setConvertBusy(delta, action) {
+    convertBusyCount = Math.max(0, convertBusyCount + delta);
+    const busy = convertBusyCount > 0;
+    if (delta > 0) {
+      ["preflightLog", "convertLog"].forEach((id) => appendLog(id, `Running "${action}" on the controller(s) over SSH — this can take a minute for a large batch. Wait for the result below…`));
+    }
+    CONVERT_ACTION_BUTTONS.forEach((id) => {
+      const btn = document.getElementById(id);
+      if (!btn) return;
+      if (busy) {
+        if (!btn.dataset.busyLabel) { btn.dataset.busyLabel = btn.textContent; btn.dataset.wasDisabled = btn.disabled ? "1" : ""; }
+        btn.disabled = true;
+        btn.textContent = "Working…";
+      } else if (btn.dataset.busyLabel) {
+        btn.textContent = btn.dataset.busyLabel;
+        btn.disabled = btn.dataset.wasDisabled === "1";
+        delete btn.dataset.busyLabel;
+      }
+    });
+    // The Execute button's enabled state also depends on the country-code tick box.
+    if (!busy) document.getElementById("btnConvertExecute").disabled = !document.getElementById("ackCountryCode").checked;
   }
 
   function setStatus(elId, text, kind) {
