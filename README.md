@@ -33,6 +33,9 @@ pre-flight validation, batch conversion, post-migration verification, scoped rol
 **Requires Python 3.10 or newer** (needed for current, security-patched versions of
 Pillow and requests — the launcher scripts check this and tell you clearly if your
 `python3`/`python` is too old, rather than failing partway through a cryptic pip error).
+On Windows use **Python 3.10–3.13**: `start_proxy_agent.bat` looks for one of those
+through the `py` launcher (so it doesn't need to be on PATH) and skips newer installs,
+whose pinned packages would have to be compiled from source.
 
 1. Get it onto the machine that has network access to your controller/APs: the
    Connect step (step 1 in the GUI) has a **Download proxy agent (.zip)** link — it
