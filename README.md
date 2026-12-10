@@ -266,6 +266,16 @@ Before executing a conversion, the Convert & Rollback tab surfaces:
   results the response contains and shows each item's full raw content; if no array
   is found at all, it falls back to a note pointing at the raw JSON in the log below
   (now pretty-printed, not a single-line blob).
+- **Convert commands are typed over SSH, not sent through REST** — `ap convert` is an
+  exec-mode CLI command and a real Mobility Master answers "Invalid object" to the
+  `ap_convert_*` REST objects. The proxy agent therefore opens an SSH session (TCP 22)
+  from its own machine to each AP's anchor controller, logs in with the same account
+  you connected with (held in memory only), and types `ap convert add ap-name ...`,
+  `ap convert pre-validate specific-aps`, `ap convert active specific-aps ...`,
+  `ap convert cancel` / `clear-all`, and `show ap convert-status`. The log shows each
+  command and the controller's answer. That account must be able to SSH to the
+  managed devices and land in enable mode. `convert_transport` in
+  `proxy-agent/endpoints.yaml` switches back to REST.
 - **Firmware source without hosting an image** — two delivery methods avoid running
   your own server: **HPE cloud** sends HPE's documented
   `server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP <image>`

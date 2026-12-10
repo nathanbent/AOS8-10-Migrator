@@ -796,9 +796,16 @@
     return Array.from(byPath.entries()).map(([config_path, ap_names]) => ({ config_path, ap_names }));
   }
 
+  /** Convert actions are typed on the controller's CLI over SSH; show what was
+   * typed and what the controller answered instead of a JSON blob. */
+  function formatActionResult(result) {
+    if (!result || !Array.isArray(result.commands)) return JSON.stringify(result, null, 2);
+    return `on controller ${result.controller}\n` + result.commands.map((c) => `  # ${c.command}\n${(c.output || "(accepted, no output)").split("\n").map((l) => "    " + l).join("\n")}`).join("\n");
+  }
+
   function logGroupResults(logId, label, groups) {
     (groups.groups || []).forEach((g) => {
-      appendLog(logId, `${label} @ ${g.config_path} (${g.ap_names.length} AP${g.sent_ap_names ? ": " + g.sent_ap_names.join(", ") : ""}): ${g.error ? "ERROR " + g.error : JSON.stringify(g.result, null, 2)}`);
+      appendLog(logId, `${label} @ ${g.config_path} (${g.ap_names.length} AP${g.sent_ap_names ? ": " + g.sent_ap_names.join(", ") : ""}): ${g.error ? "ERROR " + g.error : formatActionResult(g.result)}`);
     });
   }
 
@@ -933,7 +940,7 @@
         const data = await api("GET", "/api/aos8/convert/status", {
           params: { session_id: state.aos8SessionId, config_path },
         });
-        appendLog("preflightLog", `Status @ ${config_path}: ${JSON.stringify(data)}`);
+        appendLog("preflightLog", `Status @ ${config_path}${data.controller ? " (controller " + data.controller + ")" : ""}: ${data.cli_output !== undefined ? "\n" + (data.cli_output || "(no output)") : JSON.stringify(data)}`);
       }
     } catch (err) {
       appendLog("preflightLog", `ERROR: ${err.message}`);
@@ -1065,7 +1072,14 @@
           });
         } else {
           const tr = document.createElement("tr");
-          tr.innerHTML = `<td>${config_path}</td><td>${JSON.stringify(data)}</td>`;
+          tr.innerHTML = `<td>${config_path}</td><td></td>`;
+          if (data && data.cli_output !== undefined) {
+            const pre = document.createElement("pre");
+            pre.textContent = data.cli_output || "(no output)";
+            tr.lastChild.appendChild(pre);
+          } else {
+            tr.lastChild.textContent = JSON.stringify(data);
+          }
           tbody.appendChild(tr);
           rowCount++;
         }

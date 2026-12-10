@@ -17,6 +17,7 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 import ap_lock
+import controller_cli
 import debug_log
 import firmware_check
 import migration_store as store
@@ -497,7 +498,38 @@ def aos8_aps():
     return jsonify({"raw": data, "tracked": _annotate_model_support(store.list_aps())})
 
 
-def _convert_action(action_key, session_id, groups, build_payload):
+def _controller_host_for_group(session_id, client, group):
+    """IP of the controller a convert group's commands must be typed on: the one
+    whose hierarchy node is the group's config_path, else the tracked anchor
+    controller of the group's first AP, else the controller we're connected to
+    (a standalone controller terminates its own APs)."""
+    config_path = group.get("config_path")
+    for switch in aos8_topology.get(session_id, []):
+        if switch.get("ip") and switch.get("config_path") and switch.get("config_path") == config_path:
+            return switch["ip"]
+    for mac in group.get("ap_names", []):
+        md_ip = (store.get_ap(mac) or {}).get("md_ip")
+        if md_ip:
+            return md_ip
+    return client.host
+
+
+def _run_convert_cli(client, host, commands, prompt_password=None):
+    """Type `commands` on the controller at `host` and return their outputs; raise
+    with the controller's own message if it rejects one."""
+    if not client.username or not client.password:
+        raise RuntimeError("no controller login is held for this session -- disconnect and connect to the AOS8 controller again")
+    results = controller_cli.run_commands(
+        host, client.username, client.password, commands,
+        port=int(endpoints["aos8"].get("controller_ssh_port", 22)), prompt_password=prompt_password,
+    )
+    failed = next((r for r in results if r["error"]), None)
+    if failed:
+        raise RuntimeError(f"controller {host} rejected `{failed['command']}`: {failed['output'] or failed['error']}")
+    return {"controller": host, "commands": results}
+
+
+def _convert_action(action_key, session_id, groups, build_payload, build_commands=None, prompt_password=None):
     """Run a config-object POST once per (config_path, ap_names) group, since a batch of
     selected APs can legitimately span multiple MDs and each action has to land on the
     AP's own anchor MD, not the Mobility Master.
@@ -542,10 +574,15 @@ def _convert_action(action_key, session_id, groups, build_payload):
                 )
             entry = {"config_path": config_path, "ap_names": ap_names, "sent_ap_names": sent_names}
             try:
-                result = client.post_path(endpoints["aos8"][action_key], build_payload(sent_names), config_path=config_path)
-                refusal = _controller_refusal(result)
-                if refusal:
-                    raise RuntimeError(f"controller refused the command: {refusal}")
+                if build_commands and endpoints["aos8"].get("convert_transport", "ssh") == "ssh":
+                    host = _controller_host_for_group(session_id, client, group)
+                    entry["controller"] = host
+                    result = _run_convert_cli(client, host, build_commands(sent_names), prompt_password=prompt_password)
+                else:
+                    result = client.post_path(endpoints["aos8"][action_key], build_payload(sent_names), config_path=config_path)
+                    refusal = _controller_refusal(result)
+                    if refusal:
+                        raise RuntimeError(f"controller refused the command: {refusal}")
                 results.append({**entry, "result": result})
                 debug_log.event(
                     "Convert", f"{action_key} @ {config_path} succeeded for {len(sent_names)} AP(s): {sent_names}", level="success"
@@ -580,7 +617,10 @@ def convert_add():
     for group in groups:
         for mac in group.get("ap_names", []):
             store.upsert_ap(mac, state="discovered", md_config_path=group.get("config_path"))
-    return _convert_action("ap_convert_add", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names})
+    return _convert_action(
+        "ap_convert_add", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names},
+        build_commands=lambda ap_names: [f"ap convert add ap-name {_cli_word(name)}" for name in ap_names],
+    )
 
 
 @app.post("/api/aos8/convert/prevalidate")
@@ -590,7 +630,43 @@ def convert_prevalidate():
     for group in groups:
         for mac in group.get("ap_names", []):
             store.set_state(mac, "pre_validated")
-    return _convert_action("ap_convert_prevalidate", body.get("session_id"), groups, lambda ap_names: {})
+    return _convert_action(
+        "ap_convert_prevalidate", body.get("session_id"), groups, lambda ap_names: {},
+        build_commands=lambda ap_names: ["ap convert pre-validate specific-aps"],
+    )
+
+
+def _cli_word(value):
+    """One CLI argument: refuse anything that could break out of the command line,
+    and quote it if it contains a space (AOS accepts "double quoted" arguments)."""
+    text = str(value if value is not None else "").strip()
+    if not text or any(ch in text for ch in '\r\n"?') or any(ord(ch) < 32 for ch in text):
+        raise RuntimeError(f"value {text!r} can't be used in a controller command")
+    return f'"{text}"' if " " in text else text
+
+
+def _convert_active_command(firmware):
+    """The documented `ap convert active specific-aps ...` line for a firmware source.
+
+    activate / local-flash / server http are confirmed against HPE's CLI reference and
+    migration guide. The tftp, ftp and scp argument orders are UNVERIFIED best guesses
+    (the guide only says the scp form takes a username, host and image filename)."""
+    base = "ap convert active specific-aps"
+    kind = (firmware.get("server_type") or "").lower()
+    if kind == "activate":
+        return f"{base} activate"
+    image = _cli_word(firmware.get("filename"))
+    if kind == "local-flash":
+        return f"{base} local-flash {image}"
+    host = _cli_word(firmware.get("host"))
+    if kind in ("http", "https"):
+        path = (firmware.get("path") or "").strip().strip("/")
+        return f"{base} server {kind} {host}" + (f" path {_cli_word(path)}" if path else "") + f" {image}"
+    if kind in ("tftp", "ftp"):
+        return f"{base} server {kind} {host} {image}"
+    if kind == "scp":
+        return f"{base} server scp {_cli_word(firmware.get('username'))} {host} {image}"
+    raise RuntimeError(f"unknown firmware delivery method {kind!r}")
 
 
 @app.post("/api/aos8/convert/execute")
@@ -601,9 +677,6 @@ def convert_execute():
     body = request.get_json(force=True)
     groups = _groups_from_body(body)
     firmware = body.get("firmware", {})
-    for group in groups:
-        for mac in group.get("ap_names", []):
-            store.set_state(mac, "converting")
 
     def build_payload(ap_names):
         if firmware.get("server_type") == "activate":
@@ -627,7 +700,17 @@ def convert_execute():
             }
         return payload
 
-    response = _convert_action("ap_convert_active", body.get("session_id"), groups, build_payload)
+    try:
+        active_command = _convert_active_command(firmware)
+    except RuntimeError as exc:
+        return error_response(exc)
+    for group in groups:
+        for mac in group.get("ap_names", []):
+            store.set_state(mac, "converting")
+    response = _convert_action(
+        "ap_convert_active", body.get("session_id"), groups, build_payload,
+        build_commands=lambda ap_names: [active_command], prompt_password=firmware.get("password"),
+    )
     payload = response.get_json() if hasattr(response, "get_json") else None
     if payload and "groups" in payload:
         total_aps = sum(len(g.get("ap_names", [])) for g in payload["groups"])
@@ -648,7 +731,10 @@ def convert_cancel():
     for group in groups:
         for mac in group.get("ap_names", []):
             store.set_state(mac, "rolled_back", notes="Cancelled in-flight conversion")
-    return _convert_action("ap_convert_cancel", body.get("session_id"), groups, lambda ap_names: {})
+    return _convert_action(
+        "ap_convert_cancel", body.get("session_id"), groups, lambda ap_names: {},
+        build_commands=lambda ap_names: ["ap convert cancel"],
+    )
 
 
 @app.post("/api/aos8/convert/clear-all")
@@ -665,7 +751,10 @@ def convert_clear_all():
     body = request.get_json(force=True)
     config_paths = body.get("config_paths") or ["/md"]
     groups = [{"config_path": cp, "ap_names": []} for cp in config_paths]
-    return _convert_action("ap_convert_clear_all", body.get("session_id"), groups, lambda ap_names: {})
+    return _convert_action(
+        "ap_convert_clear_all", body.get("session_id"), groups, lambda ap_names: {},
+        build_commands=lambda ap_names: ["ap convert clear-all"],
+    )
 
 
 @app.get("/api/aos8/convert/status")
@@ -676,8 +765,15 @@ def convert_status():
     except KeyError as exc:
         return error_response(exc, 401)
     config_path = request.args.get("config_path", "/md")
+    command = endpoints["aos8"]["ap_convert_status_command"]
     try:
-        data = client.show_command(endpoints["aos8"]["ap_convert_status_command"], config_path=config_path)
+        if endpoints["aos8"].get("convert_transport", "ssh") == "ssh":
+            # Conversion state lives on the controller the APs terminate on, so ask
+            # that controller directly rather than the one we're logged in to.
+            host = _controller_host_for_group(session_id, client, {"config_path": config_path})
+            result = _run_convert_cli(client, host, [command])
+            return jsonify({"controller": host, "cli_output": result["commands"][0]["output"]})
+        data = client.show_command(command, config_path=config_path)
     except Exception as exc:  # noqa: BLE001
         return error_response(exc, 502)
     return jsonify(data)
